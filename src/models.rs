@@ -59,6 +59,22 @@ static STATE: LazyLock<Mutex<[State; 3]>> = LazyLock::new(|| {
     Mutex::new(Part::ALL.map(|p| if locate(p).is_some() { State::Ready } else { State::Missing }))
 });
 
+/// Что мешает загрузке прямо сейчас. Пусто, пока данные идут.
+static TROUBLE: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn trouble() -> Option<String> {
+    TROUBLE.lock().unwrap().clone()
+}
+
+fn note(s: Option<String>) {
+    let mut t = TROUBLE.lock().unwrap();
+    if *t != s {
+        *t = s;
+        drop(t);
+        core::repaint();
+    }
+}
+
 pub fn state(p: Part) -> State {
     STATE.lock().unwrap()[p as usize].clone()
 }
@@ -112,7 +128,8 @@ pub fn fetch(p: Part, done: impl FnOnce(bool) + Send + 'static) {
         }
     }
     std::thread::spawn(move || {
-        let r = run(p);
+        let r = std::panic::catch_unwind(|| run(p)).unwrap_or_else(|_| Err(anyhow::anyhow!("внутренняя ошибка, подробности в crash.log")));
+        note(None);
         if let Err(e) = &r {
             log::error(&format!("загрузка «{}»: {e:#}", p.title()));
             set(p, State::Failed(human(e)));
@@ -183,13 +200,38 @@ fn unpack(file: &Path, root: &Path, dir: &str, f: impl FnOnce(File, &Path) -> Re
     Ok(())
 }
 
+/// Если человек сам скачал архив браузером и положил рядом с программой
+/// или оставил в «Загрузках», берём его оттуда.
+fn by_hand(name: &str, sha: &str) -> Option<PathBuf> {
+    let near = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.to_path_buf()));
+    let home = std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Downloads"));
+    [near, home].into_iter().flatten().map(|d| d.join(name)).find(|p| p.is_file() && hash(p).is_ok_and(|h| h == sha))
+}
+
+fn hash(p: &Path) -> Result<String> {
+    let mut h = Sha256::new();
+    std::io::copy(&mut File::open(p)?, &mut h)?;
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
 fn download(url: &str, to: &Path, sha: Option<&str>, progress: impl Fn(f32)) -> Result<()> {
     let part = PathBuf::from(format!("{}.part", to.display()));
+    if let Some(found) = sha.and_then(|sha| by_hand(url.rsplit('/').next()?, sha)) {
+        std::fs::copy(found, to)?;
+        return Ok(());
+    }
     let mut tries = 0;
     let size = || std::fs::metadata(&part).map_or(0, |m| m.len());
+    // На Windows сначала пробуем её собственную сеть, потом свою, и так по очереди.
+    let mut native = true;
     loop {
         let before = size();
-        match attempt(url, &part, &progress) {
+        let r = attempt(url, &part, native, &progress);
+        if let Err(e) = &r {
+            note(Some(human(e)));
+            native = !native;
+        }
+        match r {
             Ok(()) => break,
             // Скачали хоть что-то — значит, связь живая, попытки не тратим.
             Err(e) if size() > before => {
@@ -206,10 +248,7 @@ fn download(url: &str, to: &Path, sha: Option<&str>, progress: impl Fn(f32)) -> 
         }
     }
     if let Some(want) = sha {
-        let mut h = Sha256::new();
-        std::io::copy(&mut File::open(&part)?, &mut h)?;
-        let got: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-        if got != want {
+        if hash(&part)? != want {
             let _ = std::fs::remove_file(&part);
             bail!("файл скачался с ошибкой, попробуй ещё раз");
         }
@@ -218,31 +257,20 @@ fn download(url: &str, to: &Path, sha: Option<&str>, progress: impl Fn(f32)) -> 
     Ok(())
 }
 
-fn attempt(url: &str, part: &Path, progress: &impl Fn(f32)) -> Result<()> {
+fn attempt(url: &str, part: &Path, native: bool, progress: &impl Fn(f32)) -> Result<()> {
     let mut f = std::fs::OpenOptions::new().create(true).append(true).read(true).open(part)?;
     let mut have = f.seek(SeekFrom::End(0))?;
-    let agent: ureq::Agent = crate::net::builder()
-        .timeout_recv_response(Some(Duration::from_secs(40)))
-        // Сеть могла замолчать посреди файла: переподключаемся и продолжаем с того же места.
-        .timeout_recv_body(Some(Duration::from_secs(300)))
-        .build()
-        .into();
-    let mut req = agent.get(url);
-    if have > 0 {
-        req = req.header("Range", format!("bytes={have}-"));
-    }
-    let resp = req.call()?;
-    let len = |n: &str| resp.headers().get(n).and_then(|v| v.to_str().ok()).map(String::from);
-    let total = match resp.status().as_u16() {
-        206 => len("content-range").and_then(|r| r.rsplit('/').next()?.parse().ok()).unwrap_or(0u64),
+    let resp = crate::net::download(url, have, native)?;
+    let total = match resp.status {
+        206 => resp.total.unwrap_or(0),
         200 => {
             f.set_len(0)?;
             have = 0;
-            len("content-length").and_then(|v| v.parse().ok()).unwrap_or(0)
+            resp.length.unwrap_or(0)
         }
         416 => {
             // Файл уже скачан целиком — или остаток не от него. Размер подтвердит хэш.
-            if len("content-range").and_then(|r| r.rsplit('/').next()?.parse::<u64>().ok()) == Some(have) {
+            if resp.total == Some(have) {
                 return Ok(());
             }
             f.set_len(0)?;
@@ -250,7 +278,7 @@ fn attempt(url: &str, part: &Path, progress: &impl Fn(f32)) -> Result<()> {
         }
         s => bail!("сервер ответил {s}"),
     };
-    let mut body = resp.into_body().into_with_config().limit(u64::MAX).reader();
+    let mut body = resp.body;
     let mut buf = vec![0u8; 1 << 17];
     let mut shown = Instant::now() - Duration::from_secs(1);
     loop {
@@ -260,6 +288,7 @@ fn attempt(url: &str, part: &Path, progress: &impl Fn(f32)) -> Result<()> {
         }
         f.write_all(&buf[..n])?;
         have += n as u64;
+        note(None);
         if total > 0 && shown.elapsed() > Duration::from_millis(120) {
             shown = Instant::now();
             progress((have as f64 / total as f64) as f32);

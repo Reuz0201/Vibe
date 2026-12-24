@@ -389,7 +389,11 @@ impl App {
         let (t, sub) = if let Some(e) = failed.filter(|_| !busy) {
             ("Не скачалось".to_string(), e)
         } else if busy {
-            (format!("{:.0}%", (done / total as f32 * 100.0).min(99.0)), format!("Качаю слух и голос: {done:.0} из {total} МБ. Дальше интернет для них не нужен"))
+            (format!("{:.0}%", (done / total as f32 * 100.0).min(99.0)), match models::trouble() {
+                Some(e) => format!("Пробую ещё раз: {e}"),
+                None if done < 0.5 => "Соединяюсь".into(),
+                None => format!("Качаю слух и голос: {done:.0} из {total} МБ. Дальше интернет для них не нужен"),
+            })
         } else {
             ("Дай мне уши и голос".into(), format!("Один раз скачаю {total} МБ, дальше всё работает прямо на твоём компьютере"))
         };
@@ -799,6 +803,7 @@ impl App {
                             }
                         }
                     }
+                    State::Loading(f) if models::trouble().is_some() => progress(ui, f, &format!("Пробую ещё раз: {}", models::trouble().unwrap_or_default())),
                     State::Loading(f) => progress(ui, f, &format!("Качаю: {:.1} из {:.1} ГБ", f * Part::Brain.megabytes() as f32 / 1000.0, Part::Brain.megabytes() as f32 / 1000.0)),
                     State::Unpacking => progress(ui, 1.0, "Распаковываю"),
                     s => {

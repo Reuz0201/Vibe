@@ -19,6 +19,13 @@ Windows может предупредить о неизвестном издат
 
 Настройки, ключи, свои команды и напоминания берутся из старой версии сами (`%LocalAppData%\VoiceAssistant`). В Телеграм нужно один раз войти заново.
 
+## Если не скачивается
+
+Vibe качает файлы через сеть Windows и учитывает её прокси. Если связи с GitHub нет, скачай два архива браузером и оставь их в «Загрузках», распаковывать не нужно. Потом нажми «Скачать» ещё раз.
+
+- [Слух, 170 МБ](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-transducer-punct-giga-am-v3-russian-2025-12-16.tar.bz2)
+- [Голос, 129 МБ](https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-supertonic-3-tts-int8-2026-05-11.tar.bz2)
+
 ## Что внутри
 
 | Часть | Чем сделана |
