@@ -1,0 +1,69 @@
+# Собирает Vibe для Windows. На каждый push архив лежит в Actions,
+# а при публикации релиза сам прикладывается к нему.
+name: Сборка
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "screenshots/**"]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SHERPA: sherpa-onnx-v2.0.4-win-x64-shared-MT-Release
+  SHERPA_SHA256: 111d4a471e049b65137bef589837f4fdcab4d4732cc4e4a7f2412f16063d41bc
+  TARGET: x86_64-pc-windows-gnu
+
+jobs:
+  windows:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write # приложить архив к релизу
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Компилятор
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq g++-mingw-w64-x86-64
+          rustup toolchain install 1.97.0 --profile minimal --target "$TARGET"
+          rustup default 1.97.0
+
+      - name: Библиотека слуха и голоса
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o sherpa.tar.bz2 "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/$SHERPA.tar.bz2"
+          echo "$SHERPA_SHA256  sherpa.tar.bz2" | sha256sum -c
+          tar xjf sherpa.tar.bz2
+          echo "SHERPA_ONNX_LIB_DIR=$RUNNER_TEMP/$SHERPA/lib" >> "$GITHUB_ENV"
+
+      - name: Сборка
+        run: cargo build --release --locked --target "$TARGET"
+
+      - name: Архив
+        run: |
+          mkdir -p out/Vibe/licenses
+          cp "target/$TARGET/release/Vibe.exe" "$SHERPA_ONNX_LIB_DIR"/{sherpa-onnx-c-api,onnxruntime}.dll out/Vibe/
+          cp assets/fonts/*OFL.txt out/Vibe/licenses/
+          grep -v '^!\[' README.md > out/Vibe/README.md
+          cd out && zip -r Vibe-windows.zip Vibe
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Vibe-windows
+          path: out/Vibe
+          if-no-files-found: error
+
+      - name: Приложить к релизу
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" out/Vibe-windows.zip --clobber --repo "$GITHUB_REPOSITORY"
