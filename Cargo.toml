@@ -1,0 +1,58 @@
+[package]
+name = "vibe"
+version = "2.0.0"
+edition = "2021"
+description = "Vibe — голосовой ассистент для Windows"
+
+[[bin]]
+name = "Vibe"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11"] }
+egui-phosphor = "*"
+sherpa-onnx = { version = "2.0.4", default-features = false, features = ["shared"] }
+cpal = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", features = ["json", "platform-verifier"] }
+regex = "1"
+chrono = "0.4"
+base64 = "0.22"
+sha2 = "0.10"
+hmac = "0.12"
+urlencoding = "2"
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }
+tiny-skia = "0.11"
+tar = "0.4"
+bzip2 = "0.6"
+zip = { version = "4", default-features = false, features = ["deflate"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net"] }
+grammers-client = { version = "0.12", features = ["proxy"] }
+grammers-session = { version = "0.12", default-features = false, features = ["serde"] }
+raw-window-handle = "0.6"
+anyhow = "1"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+windows = { version = "0.101", features = [
+  "Foundation", "Foundation_Collections", "Media_Control",
+  "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security_Cryptography",
+  "Win32_Media_Audio", "Win32_Media_Audio_Endpoints",
+  "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Graphics_Dwm", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_Shutdown", "Win32_System_JobObjects",
+  "Win32_System_Power", "Win32_System_SystemInformation",
+  "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_HiDpi",
+] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "unwind"
+
+[profile.dev]
+opt-level = 1

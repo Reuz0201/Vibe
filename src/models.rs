@@ -1,0 +1,291 @@
+//! Модели: где лежат и как докачиваются. Сначала ищем папку models рядом с программой,
+//! затем в данных пользователя. Недостающее качаем один раз, с докачкой после обрыва.
+
+use crate::{core, log, settings::data_dir};
+use anyhow::{bail, Context, Result};
+use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+const SHERPA: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download";
+pub const HEAR_DIR: &str = "sherpa-onnx-nemo-transducer-punct-giga-am-v3-russian-2025-12-16";
+pub const VOICE_DIR: &str = "sherpa-onnx-supertonic-3-tts-int8-2026-05-11";
+const LLAMA_DIR: &str = "llama-b12359";
+const LLAMA_URL: &str = "https://github.com/ggml-org/llama.cpp/releases/download/b12359/llama-b12359-bin-win-vulkan-x64.zip";
+pub const BRAIN_FILE: &str = "gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf";
+const BRAIN_URL: &str = "https://huggingface.co/unsloth/gemma-4-E4B-it-qat-GGUF/resolve/main/gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf";
+pub const BRAIN_NAME: &str = "Gemma 4 E4B";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Part {
+    Hear,
+    Voice,
+    Brain,
+}
+
+impl Part {
+    pub const ALL: [Part; 3] = [Part::Hear, Part::Voice, Part::Brain];
+    pub fn title(self) -> &'static str {
+        match self {
+            Part::Hear => "Слух",
+            Part::Voice => "Голос",
+            Part::Brain => "Нейронка",
+        }
+    }
+    /// Сколько качать, МБ.
+    pub fn megabytes(self) -> u32 {
+        match self {
+            Part::Hear => 170,
+            Part::Voice => 129,
+            Part::Brain => 4240,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum State {
+    Missing,
+    /// Доля 0..1
+    Loading(f32),
+    Unpacking,
+    Ready,
+    Failed(String),
+}
+
+static STATE: LazyLock<Mutex<[State; 3]>> = LazyLock::new(|| {
+    Mutex::new(Part::ALL.map(|p| if locate(p).is_some() { State::Ready } else { State::Missing }))
+});
+
+pub fn state(p: Part) -> State {
+    STATE.lock().unwrap()[p as usize].clone()
+}
+
+fn set(p: Part, s: State) {
+    STATE.lock().unwrap()[p as usize] = s;
+    core::repaint();
+}
+
+fn find(rel: &str) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    exe.ancestors()
+        .skip(1)
+        .take(5)
+        .map(|d| d.join("models"))
+        .chain([data_dir().join("models")])
+        .map(|d| d.join(rel))
+        .find(|p| p.exists())
+}
+
+pub fn locate(p: Part) -> Option<PathBuf> {
+    match p {
+        Part::Hear => find(HEAR_DIR),
+        Part::Voice => find(VOICE_DIR),
+        Part::Brain => llama_server().and(find(BRAIN_FILE)),
+    }
+}
+
+pub fn llama_server() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "llama-server.exe" } else { "llama-server" };
+    find(&format!("{LLAMA_DIR}/{name}"))
+}
+
+/// Детектор речи маленький, поэтому вшит в программу; библиотеке нужен файл на диске.
+pub fn vad_model() -> Result<PathBuf> {
+    const VAD: &[u8] = include_bytes!("../assets/silero_vad.onnx");
+    let p = data_dir().join("silero_vad.onnx");
+    if std::fs::metadata(&p).map(|m| m.len()).ok() != Some(VAD.len() as u64) {
+        std::fs::write(&p, VAD)?;
+    }
+    Ok(p)
+}
+
+/// Начинает загрузку, если части ещё нет и она не качается.
+pub fn fetch(p: Part, done: impl FnOnce(bool) + Send + 'static) {
+    {
+        let mut s = STATE.lock().unwrap();
+        match s[p as usize] {
+            State::Missing | State::Failed(_) => s[p as usize] = State::Loading(0.0),
+            _ => return,
+        }
+    }
+    std::thread::spawn(move || {
+        let r = run(p);
+        if let Err(e) = &r {
+            log::error(&format!("загрузка «{}»: {e:#}", p.title()));
+            set(p, State::Failed(human(e)));
+        } else {
+            set(p, State::Ready);
+        }
+        done(r.is_ok());
+    });
+}
+
+fn human(e: &anyhow::Error) -> String {
+    let s = format!("{e:#}");
+    if s.contains("os error 112") || s.contains("No space") {
+        "не хватает места на диске".into()
+    } else if s.contains("io:") || s.contains("timeout") || s.contains("Connection") || s.contains("host") {
+        "нет связи с сервером загрузки. Проверь интернет или VPN".into()
+    } else {
+        s
+    }
+}
+
+fn run(p: Part) -> Result<()> {
+    let root = data_dir().join("models");
+    std::fs::create_dir_all(&root)?;
+    let prog = move |a: f32, b: f32| move |f: f32| set(p, State::Loading(a + (b - a) * f));
+    match p {
+        Part::Hear | Part::Voice => {
+            let (dir, tag, sha) = if p == Part::Hear {
+                (HEAR_DIR, "asr-models", "f9620a0099019c6afcee26525ef9ed3297fa50dd5691c1902af0c948fc1a470b")
+            } else {
+                (VOICE_DIR, "tts-models", "82fa96f91c4ef8abaae3a14a3f4153facf88bed821d1f7331cec2700f432c427")
+            };
+            let file = root.join(format!("{dir}.tar.bz2"));
+            download(&format!("{SHERPA}/{tag}/{dir}.tar.bz2"), &file, Some(sha), prog(0.0, 1.0))?;
+            set(p, State::Unpacking);
+            unpack(&file, &root, dir, |f, to| {
+                tar::Archive::new(bzip2::read::BzDecoder::new(f)).unpack(to)?;
+                Ok(())
+            })?;
+        }
+        Part::Brain => {
+            if llama_server().is_none() {
+                let file = root.join("llama.zip");
+                download(LLAMA_URL, &file, Some("e8d18c6e4210cca87e7307c2ea78363ac8d158e4e1397358ec96ab70b53a0d5e"), prog(0.0, 0.02))?;
+                unpack(&file, &root, LLAMA_DIR, |f, to| {
+                    zip::ZipArchive::new(f)?.extract(to.join(LLAMA_DIR))?;
+                    Ok(())
+                })?;
+            }
+            if find(BRAIN_FILE).is_none() {
+                download(BRAIN_URL, &root.join(BRAIN_FILE), Some("df0fd4ee07072c607c29a0a1cb4f98918426cca12f45a2776bdd6ee6d09a4de3"), prog(0.02, 1.0))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Распаковывает во временную папку и переносит целиком: оборвали на середине —
+/// половины модели на диске не останется.
+fn unpack(file: &Path, root: &Path, dir: &str, f: impl FnOnce(File, &Path) -> Result<()>) -> Result<()> {
+    let tmp = root.join(format!("{dir}.tmp"));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+    f(File::open(file)?, &tmp).context("архив повреждён")?;
+    std::fs::rename(tmp.join(dir), root.join(dir))?;
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_file(file);
+    Ok(())
+}
+
+fn download(url: &str, to: &Path, sha: Option<&str>, progress: impl Fn(f32)) -> Result<()> {
+    let part = PathBuf::from(format!("{}.part", to.display()));
+    let mut tries = 0;
+    let size = || std::fs::metadata(&part).map_or(0, |m| m.len());
+    loop {
+        let before = size();
+        match attempt(url, &part, &progress) {
+            Ok(()) => break,
+            // Скачали хоть что-то — значит, связь живая, попытки не тратим.
+            Err(e) if size() > before => {
+                tries = 0;
+                log::error(&format!("загрузка прервалась ({e:#}), продолжаю"));
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            Err(e) if tries < 5 => {
+                tries += 1;
+                log::error(&format!("загрузка прервалась ({e:#}), продолжаю с того же места"));
+                std::thread::sleep(Duration::from_secs(tries * 2));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if let Some(want) = sha {
+        let mut h = Sha256::new();
+        std::io::copy(&mut File::open(&part)?, &mut h)?;
+        let got: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        if got != want {
+            let _ = std::fs::remove_file(&part);
+            bail!("файл скачался с ошибкой, попробуй ещё раз");
+        }
+    }
+    std::fs::rename(part, to)?;
+    Ok(())
+}
+
+fn attempt(url: &str, part: &Path, progress: &impl Fn(f32)) -> Result<()> {
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).read(true).open(part)?;
+    let mut have = f.seek(SeekFrom::End(0))?;
+    let agent: ureq::Agent = crate::net::builder()
+        .timeout_recv_response(Some(Duration::from_secs(40)))
+        // Сеть могла замолчать посреди файла: переподключаемся и продолжаем с того же места.
+        .timeout_recv_body(Some(Duration::from_secs(300)))
+        .build()
+        .into();
+    let mut req = agent.get(url);
+    if have > 0 {
+        req = req.header("Range", format!("bytes={have}-"));
+    }
+    let resp = req.call()?;
+    let len = |n: &str| resp.headers().get(n).and_then(|v| v.to_str().ok()).map(String::from);
+    let total = match resp.status().as_u16() {
+        206 => len("content-range").and_then(|r| r.rsplit('/').next()?.parse().ok()).unwrap_or(0u64),
+        200 => {
+            f.set_len(0)?;
+            have = 0;
+            len("content-length").and_then(|v| v.parse().ok()).unwrap_or(0)
+        }
+        416 => {
+            // Файл уже скачан целиком — или остаток не от него. Размер подтвердит хэш.
+            if len("content-range").and_then(|r| r.rsplit('/').next()?.parse::<u64>().ok()) == Some(have) {
+                return Ok(());
+            }
+            f.set_len(0)?;
+            bail!("начинаю файл заново");
+        }
+        s => bail!("сервер ответил {s}"),
+    };
+    let mut body = resp.into_body().into_with_config().limit(u64::MAX).reader();
+    let mut buf = vec![0u8; 1 << 17];
+    let mut shown = Instant::now() - Duration::from_secs(1);
+    loop {
+        let n = body.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        f.write_all(&buf[..n])?;
+        have += n as u64;
+        if total > 0 && shown.elapsed() > Duration::from_millis(120) {
+            shown = Instant::now();
+            progress((have as f64 / total as f64) as f32);
+        }
+    }
+    if total > 0 && have != total {
+        bail!("соединение оборвалось");
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+pub fn demo(s: State) {
+    let mut a = STATE.lock().unwrap();
+    a[0] = s.clone();
+    a[1] = s;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Настоящая загрузка, 129 МБ: cargo test -- --ignored downloads
+    #[test]
+    #[ignore]
+    fn downloads() {
+        run(Part::Voice).unwrap();
+        assert!(locate(Part::Voice).unwrap().join("vocoder.int8.onnx").exists());
+    }
+}
