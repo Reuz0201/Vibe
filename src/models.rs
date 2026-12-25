@@ -140,10 +140,21 @@ pub fn fetch(p: Part, done: impl FnOnce(bool) + Send + 'static) {
     });
 }
 
+/// Загрузка без окна, для проверки: Vibe.exe --download
+pub fn fetch_now(p: Part) -> Result<()> {
+    if locate(p).is_none() {
+        run(p)?;
+    }
+    set(p, State::Ready);
+    Ok(())
+}
+
 fn human(e: &anyhow::Error) -> String {
     let s = format!("{e:#}");
     if s.contains("os error 112") || s.contains("No space") {
         "не хватает места на диске".into()
+    } else if s.contains("os error 5)") {
+        format!("Windows не даёт записать файл в папку {}", data_dir().join("models").display())
     } else if s.contains("io:") || s.contains("timeout") || s.contains("Connection") || s.contains("host") {
         "нет связи с сервером загрузки. Проверь интернет или VPN".into()
     } else {
@@ -194,7 +205,7 @@ fn unpack(file: &Path, root: &Path, dir: &str, f: impl FnOnce(File, &Path) -> Re
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
     f(File::open(file)?, &tmp).context("архив повреждён")?;
-    std::fs::rename(tmp.join(dir), root.join(dir))?;
+    rename(&tmp.join(dir), &root.join(dir))?;
     let _ = std::fs::remove_dir_all(&tmp);
     let _ = std::fs::remove_file(file);
     Ok(())
@@ -253,18 +264,35 @@ fn download(url: &str, to: &Path, sha: Option<&str>, progress: impl Fn(f32)) -> 
             bail!("файл скачался с ошибкой, попробуй ещё раз");
         }
     }
-    std::fs::rename(part, to)?;
+    rename(&part, to)?;
     Ok(())
 }
 
+fn restart(f: &mut File) -> std::io::Result<()> {
+    f.set_len(0)?;
+    f.rewind()
+}
+
+/// Свежие файлы пару секунд может держать антивирус, и Windows отказывает в доступе.
+fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    for _ in 0..20 {
+        match std::fs::rename(from, to) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => std::thread::sleep(Duration::from_millis(500)),
+            r => return r,
+        }
+    }
+    std::fs::rename(from, to)
+}
+
 fn attempt(url: &str, part: &Path, native: bool, progress: &impl Fn(f32)) -> Result<()> {
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).read(true).open(part)?;
+    // Не append: файл, открытый на дозапись, Windows не даёт обрезать («Отказано в доступе»).
+    let mut f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).read(true).open(part)?;
     let mut have = f.seek(SeekFrom::End(0))?;
     let resp = crate::net::download(url, have, native)?;
     let total = match resp.status {
         206 => resp.total.unwrap_or(0),
         200 => {
-            f.set_len(0)?;
+            restart(&mut f)?;
             have = 0;
             resp.length.unwrap_or(0)
         }
@@ -273,7 +301,7 @@ fn attempt(url: &str, part: &Path, native: bool, progress: &impl Fn(f32)) -> Res
             if resp.total == Some(have) {
                 return Ok(());
             }
-            f.set_len(0)?;
+            restart(&mut f)?;
             bail!("начинаю файл заново");
         }
         s => bail!("сервер ответил {s}"),
@@ -310,6 +338,21 @@ pub fn demo(s: State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Остаток прошлой загрузки обрезается, и запись идёт с начала файла.
+    #[test]
+    fn restarts_file() {
+        let p = std::env::temp_dir().join(format!("vibe-restart-{}", std::process::id()));
+        std::fs::write(&p, b"old").unwrap();
+        let mut f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).read(true).open(&p).unwrap();
+        assert_eq!(f.seek(SeekFrom::End(0)).unwrap(), 3);
+        restart(&mut f).unwrap();
+        f.write_all(b"new!").unwrap();
+        drop(f);
+        assert_eq!(std::fs::read(&p).unwrap(), b"new!");
+        let _ = std::fs::remove_file(p);
+    }
+
     /// Настоящая загрузка, 129 МБ: cargo test -- --ignored downloads
     #[test]
     #[ignore]

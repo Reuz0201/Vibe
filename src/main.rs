@@ -62,6 +62,20 @@ impl eframe::App for Window {
 
 fn main() -> eframe::Result {
     log::install_panic_hook();
+    if let Some(i) = std::env::args().position(|a| a == "--download") {
+        use models::Part::{Brain, Hear, Voice};
+        let parts = if std::env::args().nth(i + 1).as_deref() == Some("brain") { vec![Brain] } else { vec![Hear, Voice] };
+        for p in parts {
+            let r = models::fetch_now(p);
+            println!("{}: {}", p.title(), r.as_ref().map_or_else(|e| format!("⚠ {e:#}"), |_| "скачано".into()));
+            if r.is_err() {
+                std::process::exit(1);
+            }
+        }
+        if !std::env::args().any(|a| a == "--self-test") {
+            std::process::exit(0);
+        }
+    }
     if std::env::args().any(|a| a == "--self-test") {
         std::process::exit(self_test());
     }

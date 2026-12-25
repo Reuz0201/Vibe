@@ -1,4 +1,4 @@
-# Собирает Vibe для Windows. На каждый push архив лежит в Actions,
+# Собирает Vibe и проверяет его на настоящей Windows. На каждый push архив лежит в Actions,
 # а при публикации релиза сам прикладывается к нему.
 name: Сборка
 
@@ -22,8 +22,6 @@ jobs:
   windows:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    permissions:
-      contents: write # приложить архив к релизу
     steps:
       - uses: actions/checkout@v7
         with:
@@ -53,7 +51,6 @@ jobs:
           cp "target/$TARGET/release/Vibe.exe" "$SHERPA_ONNX_LIB_DIR"/{sherpa-onnx-c-api,onnxruntime}.dll out/Vibe/
           cp assets/fonts/*OFL.txt out/Vibe/licenses/
           grep -v '^!\[' README.md > out/Vibe/README.md
-          cd out && zip -r Vibe-windows.zip Vibe
 
       - uses: actions/upload-artifact@v7
         with:
@@ -61,9 +58,46 @@ jobs:
           path: out/Vibe
           if-no-files-found: error
 
-      - name: Приложить к релизу
-        if: github.event_name == 'release'
+  # Настоящая Windows: скачиваем модели самим Vibe и проверяем, что он слышит и говорит.
+  check:
+    needs: windows
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: Vibe-windows
+          path: Vibe
+      - name: Загрузка, голос и слух
+        run: |
+          Vibe/Vibe.exe --download --self-test > check.log 2>&1 && ok=1 || ok=0
+          cat check.log "$LOCALAPPDATA/VoiceAssistant/crash.log" 2>/dev/null || true
+          test $ok = 1
+      - name: Нейронка
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          Vibe/Vibe.exe --download brain > brain.log 2>&1 && Vibe/Vibe.exe --ask "Почему небо голубое?" >> brain.log 2>&1 || true
+          cat brain.log
+          tail -15 "$LOCALAPPDATA/VoiceAssistant/llm.log" || true
+          grep -q '→' brain.log && ! grep -q '⚠' brain.log
+
+  release:
+    if: github.event_name == 'release'
+    needs: check
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # приложить архив к релизу
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: Vibe-windows
+          path: Vibe
+      - run: |
+          zip -r Vibe-windows.zip Vibe
+          gh release upload "$TAG" Vibe-windows.zip --clobber --repo "$GITHUB_REPOSITORY"
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$TAG" out/Vibe-windows.zip --clobber --repo "$GITHUB_REPOSITORY"
